@@ -8,7 +8,19 @@ Blue Team Quest 실습 랩: VirtualBox + Ubuntu 24.04 웹서버를 코드로 정
 
 \## 재구축 방법
 
-(Step 4에서 작성: vagrant up 한 줄)
+git clone https://github.com/suwon-jang3869/blueteam-lab.git
+
+cd blueteam-lab
+
+vagrant up
+
+
+
+\## 확인
+
+부팅 후 30초 정도 기다린 뒤 실행:
+
+curl.exe http://192.168.56.10
 
 
 
