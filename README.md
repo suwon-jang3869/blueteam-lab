@@ -34,3 +34,5 @@ curl.exe http://192.168.56.10
 
 \- docs/logs/: 문제 해결 로그
 
+
+- [랩 구성도](docs/lab-diagram.md)
