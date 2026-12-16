@@ -10,6 +10,9 @@ Vagrant.configure("2") do |config|
       vb.cpus = 2
     end
 
-    web.vm.provision "shell", path: "scripts/provision-web.sh"
+    # base: ?? ?? ?? (nginx, python, ???)
+    web.vm.provision "base", type: "shell", path: "scripts/provision-web.sh"
+    # app: ? ??? VM? ???? ??? ???
+    web.vm.provision "app", type: "shell", path: "scripts/deploy-app.sh"
   end
 end
