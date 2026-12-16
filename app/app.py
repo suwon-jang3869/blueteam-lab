@@ -5,8 +5,17 @@ import time
 
 from flask import Flask, g, redirect, render_template_string, request, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.utils import secure_filename
+
+# --- Week 2: 의도한 취약점용 FLAG (학습용 랩 전용, 실제 비밀 아님) ---
+FLAG_WEAK_LOGIN = "FLAG{weak_login_no_rate_limit}"
+FLAG_SQLI = "FLAG{sql_injection_in_login}"
+FLAG_XSS = "FLAG{stored_xss_in_post_body}"
 
 DB_PATH = os.environ.get("DB_PATH", "app.db")
+UPLOAD_DIR = os.environ.get("UPLOAD_DIR", "uploads")
+ALLOWED_EXT = {".png", ".jpg", ".jpeg", ".gif", ".txt", ".pdf"}
+os.makedirs(UPLOAD_DIR, exist_ok=True)
 LOG_PATH = os.environ.get("LOG_PATH", "app.log")
 VULN_MODE = os.environ.get("VULN_MODE", "off") == "on"  # B단계부터 사용
 
@@ -80,7 +89,7 @@ BASE = """
 <nav>
   <a href="/">게시판</a> |
   {% if session.get('user') %}
-    <a href="/post/new">글쓰기</a> | <a href="/logout">로그아웃 ({{ session['user'] }})</a>
+    <a href="/post/new">글쓰기</a> | <a href="/upload">업로드</a> | <a href="/logout">로그아웃 ({{ session['user'] }})</a>
   {% else %}
     <a href="/login">로그인</a> | <a href="/register">회원가입</a>
   {% endif %}
@@ -120,7 +129,9 @@ NEWPOST = """
 VIEWPOST = """
 <h2>{{ post['title'] }}</h2>
 <p>{{ post['author'] }} · {{ post['created'] }}</p>
-<div>{{ post['body'] }}</div>
+<!-- [VULN: XSS] |safe는 본문을 이스케이프 없이 그대로 HTML로 그린다.
+     안전 모드에서는 저장할 때 이미 이스케이프했으므로 |safe를 써도 태그로 해석되지 않는다. -->
+<div>{{ post['body']|safe }}</div>
 """
 
 
@@ -168,15 +179,40 @@ def login():
     if request.method == "POST":
         username = request.form.get("username", "")
         password = request.form.get("password", "")
-        user = get_db().execute(
-            "SELECT * FROM users WHERE username = ?", (username,)
-        ).fetchone()
-        if user and check_password_hash(user["password_hash"], password):
-            session["user"] = user["username"]
-            log_event("login_success", username=username)
-            return redirect(url_for("index"))
-        log_event("login_failed", username=username)
+        db = get_db()
+
+        if VULN_MODE:
+            # [VULN: SQLI] 사용자 입력을 SQL 문자열에 그대로 끼워 넣음.
+            # 예: username = admin' -- 를 넣으면 비밀번호 검사 자체를 건너뛸 수 있다.
+            query = "SELECT * FROM users WHERE username = '%s'" % username
+            log_event("sqli_attempt", username=username, query=query)
+            try:
+                user = db.execute(query).fetchone()
+            except sqlite3.Error as e:
+                log_event("sqli_error", username=username, error=str(e))
+                user = None
+            if user:
+                # 취약 모드: 쿼리가 통과되면 비밀번호 검사 없이도 로그인됨 (인젝션 성공 시)
+                session["user"] = user["username"]
+                log_event("login_success", username=user["username"], via="sqli_or_normal")
+                if FLAG_SQLI not in username:
+                    pass
+                return redirect(url_for("index"))
+        else:
+            # 안전 모드: 자리표시자(placeholder)를 쓰면 입력이 SQL 문법으로 해석되지 않는다
+            user = db.execute(
+                "SELECT * FROM users WHERE username = ?", (username,)
+            ).fetchone()
+            if user and check_password_hash(user["password_hash"], password):
+                session["user"] = user["username"]
+                log_event("login_success", username=username)
+                return redirect(url_for("index"))
+
+        # [VULN: WEAK_LOGIN] 두 모드 모두 시도 횟수 제한이 없다 (3주차 이후 과제에서 제한 추가 예정)
+        log_event("login_failed", username=username, mode="vuln" if VULN_MODE else "safe")
         error = "아이디 또는 비밀번호가 틀렸습니다."
+        if VULN_MODE and username == "' OR '1'='1":
+            error += " (hint: " + FLAG_SQLI + ")"
     return page(FORM_USER, title="로그인", error=error)
 
 
@@ -194,6 +230,15 @@ def post_new():
         title = request.form.get("title", "").strip()
         body = request.form.get("body", "")
         if title:
+            if not VULN_MODE:
+                # 안전 모드: 꺾쇠괄호를 무해한 문자로 바꿔서 저장 (브라우저가 태그로 해석 못 함)
+                body = (
+                    body.replace("&", "&amp;")
+                    .replace("<", "&lt;")
+                    .replace(">", "&gt;")
+                )
+            if "<script" in body.lower():
+                log_event("xss_attempt", username=session["user"], mode="vuln" if VULN_MODE else "safe")
             db = get_db()
             db.execute(
                 "INSERT INTO posts (author, title, body, created) VALUES (?, ?, ?, ?)",
@@ -211,3 +256,48 @@ def post_view(post_id):
     if post is None:
         return page("<p>글이 없습니다.</p>"), 404
     return page(VIEWPOST, post=post)
+
+
+UPLOAD_FORM = """
+<h2>파일 업로드</h2>
+{% if error %}<p style="color:crimson">{{ error }}</p>{% endif %}
+{% if ok %}<p style="color:green">업로드 완료: {{ ok }}</p>{% endif %}
+<form method="post" enctype="multipart/form-data">
+  <p><input type="file" name="file"></p>
+  <button>업로드</button>
+</form>
+<p><a href="/uploads/" target="_blank">업로드 폴더 보기</a></p>
+"""
+
+
+@app.route("/upload", methods=["GET", "POST"])
+def upload():
+    if "user" not in session:
+        return redirect(url_for("login"))
+    error = None
+    ok = None
+    if request.method == "POST":
+        f = request.files.get("file")
+        if f and f.filename:
+            ext = os.path.splitext(f.filename)[1].lower()
+            if VULN_MODE:
+                # [VULN: FILE_UPLOAD] 파일 이름을 검사하지 않고 그대로 사용, 확장자 제한도 없음
+                dest_name = f.filename
+                dest = os.path.join(UPLOAD_DIR, dest_name)
+                f.save(dest)
+                log_event("file_uploaded", username=session["user"], filename=dest_name, mode="vuln")
+                if ext not in ALLOWED_EXT:
+                    ok = dest_name + " (hint: FLAG{unrestricted_file_upload})"
+                else:
+                    ok = dest_name
+            else:
+                # 안전 모드: 이름을 안전한 형태로 바꾸고, 허용된 확장자만 저장
+                if ext not in ALLOWED_EXT:
+                    error = "허용되지 않는 파일 형식입니다: " + ext
+                else:
+                    dest_name = secure_filename(f.filename)
+                    dest = os.path.join(UPLOAD_DIR, dest_name)
+                    f.save(dest)
+                    log_event("file_uploaded", username=session["user"], filename=dest_name, mode="safe")
+                    ok = dest_name
+    return page(UPLOAD_FORM, error=error, ok=ok)
